@@ -167,11 +167,45 @@ class GelSightMini:
 
         if platform.system() == "Linux":
             devices = Camera.list_devices()
-            for ix in range(0,len(devices)):
+            for ix in range(len(devices)):
                 print("Device: ", devices[ix])
-            if isinstance(devices.get(device_idx), str):
+
+            if device_idx is None:
+                # Prefer GelSight Mini main stream (video-index0)
+                gelsight = [
+                    (ix, path) for ix, path in devices.items()
+                    if "GelSight" in path and "video-index0" in path
+                ]
+                if not gelsight:
+                    gelsight = [
+                        (ix, path) for ix, path in devices.items()
+                        if "GelSight" in path
+                    ]
+                if gelsight:
+                    device_idx, device_id = gelsight[0]
+                    log_message(f"Auto-selected GelSight: {device_id}")
+                elif devices:
+                    device_idx = 0
+                    device_id = devices[0]
+                    log_message(f"No GelSight found; using device 0: {device_id}")
+                else:
+                    raise RuntimeError("No camera devices found on /dev/v4l/by-id/")
+            elif device_idx in devices:
                 device_id = devices[device_idx]
+                # GelSight index1 is often a metadata stream; use index0 instead.
+                if "GelSight" in device_id and "video-index1" in device_id:
+                    for ix, path in devices.items():
+                        if "GelSight" in path and "video-index0" in path:
+                            log_message(
+                                f"Remapping GelSight video-index1 -> video-index0: {path}"
+                            )
+                            device_idx, device_id = ix, path
+                            break
+            else:
+                raise RuntimeError(f"Invalid device index {device_idx}; available: {devices}")
         else:
+            if device_idx is None:
+                raise RuntimeError("device_idx is required on non-Linux platforms")
             device_id = device_idx
 
         if self.camera:
@@ -190,7 +224,10 @@ class GelSightMini:
                 f"Camera opened successfully with resolution {current_width}x{current_height}!"
             )
         except Exception as e:
-            log_message(f"Could not open selected device: {e}")
+            self.camera = None
+            raise RuntimeError(f"Could not open selected device: {e}") from e
+
+        return device_idx
 
     def start(self) -> None:
         """

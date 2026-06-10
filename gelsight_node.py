@@ -2,12 +2,14 @@
 
 import cv2
 import numpy as np
+from collections import deque
 
 import rclpy
 from rclpy.node import Node
 
 from sensor_msgs.msg import Image
 from geometry_msgs.msg import Pose2D
+from std_msgs.msg import Bool
 from cv_bridge import CvBridge
 
 from config import GSConfig
@@ -26,6 +28,10 @@ class GelSightHolePatternNode(Node):
         self.declare_parameter("raw_image_topic", "/gelsight/image_raw")
         self.declare_parameter("masked_image_topic", "/gelsight/hole_pattern_masked")
         self.declare_parameter("pose_topic", "/gelsight/hole_pattern_pose")
+        self.declare_parameter("connector_topic", "/gelsight/connector")
+        self.declare_parameter("connector_min_markers", 10)
+        self.declare_parameter("connector_max_markers", 16)
+        self.declare_parameter("connector_median_filter_size", 40)
 
         self.declare_parameter("depth_threshold", 0.5)
         self.declare_parameter("min_blob_area", 30.0)
@@ -45,6 +51,17 @@ class GelSightHolePatternNode(Node):
         self.raw_image_topic = self.get_parameter("raw_image_topic").value
         self.masked_image_topic = self.get_parameter("masked_image_topic").value
         self.pose_topic = self.get_parameter("pose_topic").value
+        self.connector_topic = self.get_parameter("connector_topic").value
+        self.connector_min_markers = int(
+            self.get_parameter("connector_min_markers").value
+        )
+        self.connector_max_markers = int(
+            self.get_parameter("connector_max_markers").value
+        )
+        self.connector_median_filter_size = max(
+            1, int(self.get_parameter("connector_median_filter_size").value)
+        )
+        self._marker_count_history = deque(maxlen=self.connector_median_filter_size)
 
         self.depth_threshold = self.get_parameter("depth_threshold").value
         self.min_blob_area = self.get_parameter("min_blob_area").value
@@ -83,12 +100,18 @@ class GelSightHolePatternNode(Node):
         self.get_logger().info(f"Available camera devices: {devices}")
         self.get_logger().info(f"self.camera_index: {self.camera_index}")
 
-        self.cam_stream.select_device(self.camera_index)
+        self.camera_index = self.cam_stream.select_device(self.camera_index)
+        if not self.cam_stream.camera or not self.cam_stream.camera.cap:
+            raise RuntimeError(
+                f"Failed to open camera index {self.camera_index}. "
+                "Use 0 for GelSight video-index0."
+            )
         self.cam_stream.start()
 
         self.raw_pub = self.create_publisher(Image, self.raw_image_topic, 10)
         self.masked_pub = self.create_publisher(Image, self.masked_image_topic, 10)
         self.pose_pub = self.create_publisher(Pose2D, self.pose_topic, 10)
+        self.connector_pub = self.create_publisher(Bool, self.connector_topic, 10)
 
         self.timer = self.create_timer(1.0 / 30.0, self.timer_callback)
 
@@ -96,6 +119,14 @@ class GelSightHolePatternNode(Node):
         self.get_logger().info(f"Raw image topic: {self.raw_image_topic}")
         self.get_logger().info(f"Masked image topic: {self.masked_image_topic}")
         self.get_logger().info(f"Pose topic: {self.pose_topic}")
+        self.get_logger().info(f"Connector topic: {self.connector_topic}")
+        self.get_logger().info(
+            f"Connector median filter window: {self.connector_median_filter_size}"
+        )
+
+    def _median_filtered_marker_count(self, marker_count: int) -> int:
+        self._marker_count_history.append(marker_count)
+        return int(round(np.median(self._marker_count_history)))
 
     def timer_callback(self):
         frame = self.cam_stream.update(dt=0)
@@ -120,7 +151,22 @@ class GelSightHolePatternNode(Node):
 
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
-        output = self.process_frame(frame_rgb)
+        marker_blobs, marker_mask = self.detect_black_marker_blobs(frame_bgr)
+
+        marker_count = self._median_filtered_marker_count(len(marker_blobs))
+
+        connector_msg = Bool()
+        connector_msg.data = (
+            marker_count > self.connector_min_markers
+            and marker_count <= self.connector_max_markers
+        )
+        self.connector_pub.publish(connector_msg)
+
+        output = self.process_frame(
+            frame_rgb,
+            marker_blobs=marker_blobs,
+            marker_mask=marker_mask,
+        )
 
         if output is None:
             return
@@ -139,16 +185,9 @@ class GelSightHolePatternNode(Node):
             pose_msg.theta = float(pose["theta"])
             self.pose_pub.publish(pose_msg)
 
-    def process_frame(self, image_rgb):
-        image_bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
-
+    def process_frame(self, image_rgb, marker_blobs, marker_mask):
         # -------------------------------------------------------
-        # 1. Black marker / dot detection from raw GelSight image
-        # -------------------------------------------------------
-        marker_blobs, marker_mask = self.detect_black_marker_blobs(image_bgr)
-
-        # -------------------------------------------------------
-        # 2. Depth reconstruction for contact/hole pose
+        # Depth reconstruction for contact/hole pose
         # -------------------------------------------------------
         depth_map, contact_mask, grad_x, grad_y = self.reconstruction.get_depthmap(
             image=image_rgb,
